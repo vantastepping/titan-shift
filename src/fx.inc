@@ -63,24 +63,26 @@ static void CardDraw(FxCtx& c, const char* title, const char* sub, int ix, int c
 static float g_uiScale = 1.f;                                         // TitanShift.ini PanelSize (percent / 100): the size of the key list and of the name card
 struct PanelRow { const char* key; const char* name; };
 static void PanelPx(float rh, int* kpx, int* npx, int* tpx, int* sp) { const float k = g_uiScale; *kpx = (std::max)((int)(11 * k), (int)(rh * 0.60f)); *npx = (std::max)((int)(12 * k), (int)(rh * 0.66f)); *tpx = (std::max)((int)(12 * k), (int)(rh * 0.62f)); *sp = (std::max)(1, (int)(rh * 0.1f)); }
-struct PanelLay { int w = 0, h = 0, na = 0, nc = 0; float rh = 0, pad = 0, kw = 0, nx = 0, y0 = 0, yMoves = 0, yFoot = 0; };
+struct PanelLay { int w = 0, h = 0, na = 0, nc = 0; float rh = 0, pad = 0, kw = 0, nx = 0, y0 = 0, yMoves = 0, yFoot = 0, yHp = 0; };      // yHp: the line of the Titan's health at the very top (only when a text for it is given)
 static bool PanelShape(const char* k) { return k[0] > 0 && k[0] < 5; }          // PlayStation buttons come as \1 .. \4 and are drawn as shapes
-static void PanelLayout(int H, const char* title, const PanelRow* rows, int na, int nc, PanelLay& L) {
+static void PanelLayout(int H, const char* title, const PanelRow* rows, int na, int nc, PanelLay& L, const char* hp = nullptr) {
     L = PanelLay(); if (nc > 8) nc = 8; L.na = na; L.nc = nc;
     const float us = g_uiScale; float rh = (std::max)(19.f * us, floorf(H * 0.0205f * us + 0.5f)); const float gaps = 1.9f + (na && nc ? 0.55f : 0.f);
-    while (rh > 15.f * us && (1.9f + na + nc + (na && nc ? 0.55f : 0.f) + 0.6f) * rh > H * 0.64f) rh -= 1.f;      // a long list must not take over the picture
+    const float top = hp ? 1.f : 0.f;                                                                                       // one more row above the name of the form
+    while (rh > 15.f * us && (1.9f + top + na + nc + (na && nc ? 0.55f : 0.f) + 0.6f) * rh > H * 0.64f) rh -= 1.f;      // a long list must not take over the picture
     (void)gaps; L.rh = rh; L.pad = rh * 0.35f;
     int kpx, npx, tpx, sp; PanelPx(rh, &kpx, &npx, &tpx, &sp);
     float kw = rh * 1.1f, nw = 0.f; for (int i = 0; i < na + nc; i++) {
         kw = (std::max)(kw, PanelShape(rows[i].key) ? rh * 1.1f : FxTextWidth(rows[i].key, kpx, FW_SEMIBOLD)); nw = (std::max)(nw, FxTextWidth(rows[i].name, npx, FW_SEMIBOLD));
     }
-    L.kw = kw; L.nx = L.pad + kw + rh * 0.8f; const float tw = FxTextWidth(title, tpx, FW_SEMIBOLD, sp);
+    L.kw = kw; L.nx = L.pad + kw + rh * 0.8f; const float tw = (std::max)(FxTextWidth(title, tpx, FW_SEMIBOLD, sp), hp ? FxTextWidth(hp, tpx, FW_SEMIBOLD, sp) : 0.f);
     L.w = (int)ceilf((std::max)(L.nx + nw, L.pad + tw) + L.pad * 1.4f);
-    L.y0 = L.pad + rh * 0.5f; L.yMoves = L.pad + rh * 1.9f; L.yFoot = L.yMoves + na * rh + (na && nc ? rh * 0.55f : 0.f); L.h = (int)ceilf(L.yFoot + nc * rh + L.pad);
+    L.yHp = L.pad + rh * 0.5f; L.y0 = L.pad + rh * (0.5f + top); L.yMoves = L.pad + rh * (1.9f + top); L.yFoot = L.yMoves + na * rh + (na && nc ? rh * 0.55f : 0.f); L.h = (int)ceilf(L.yFoot + nc * rh + L.pad);
 }
-static void PanelDraw(FxCtx& c, const PanelLay& L, const char* title, const PanelRow* rows, int na, int nc, int hot) {
+static void PanelDraw(FxCtx& c, const PanelLay& L, const char* title, const PanelRow* rows, int na, int nc, int hot, const char* hp = nullptr) {
     const int W = c.w, H = c.h; const float rh = L.rh; FxLayer Ly; FxLayerInit(Ly, c); memset(c.px, 0, (size_t)W * H * 4);
     int kpx, npx, tpx, sp; PanelPx(rh, &kpx, &npx, &tpx, &sp);
+    if (hp) FxText(c, Ly, hp, tpx, FW_SEMIBOLD, L.pad, L.yHp, 0, 255, sp);                    // TITAN HP:100% at the very top
     FxText(c, Ly, title, tpx, FW_SEMIBOLD, L.pad, L.y0, 0, 255, sp);
     auto key = [&](const PanelRow& r, float cy, uint8_t g) {
         if (!PanelShape(r.key)) { FxText(c, Ly, r.key, kpx, FW_SEMIBOLD, L.pad, cy, 0, g); return; }

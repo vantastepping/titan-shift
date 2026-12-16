@@ -182,7 +182,8 @@ static volatile DWORD g_bUntil = 0, g_bNext = 0; static volatile LONG g_bSec = 2
 static inline bool Berserk() { return g_bUntil && (LONG)(GetTickCount() - g_bUntil) < 0; }
 static inline float BerserkSpeed() { return Berserk() ? 1.25f : 1.f; } static inline float BerserkReach() { return Berserk() ? 1.25f : 1.f; } static inline float BerserkTough() { return Berserk() ? 2.f : 1.f; }
 static void BerserkStart(); static void BerserkTick();
-static volatile LONG g_blowsToKill = 1, g_blowId = 0; static float g_atkReach = 1.f;      // TitanShift.ini BlowsToKill / AttackReach (NOTES 65): how many separate blows bring a Titan down (1 = one, as ever), and the reach of every blow as a share of its own
+static volatile LONG g_blowId = 0; static float g_atkReach = 1.f;      // g_blowId: one number per blow, so that a blow hurts a Titan once. TitanShift.ini AttackReach (NOTES 65): the reach of every blow as a share of its own
+static volatile float g_dmgMul = 1.f, g_stunMul = 1.f;      // TitanShift.ini DamageMultiplier / StunMultiplier: how much health and how much posture your blows take off a Titan (1 = 100 %, 0.5 = 50 %, 2 = 200 %)
 static int g_keyTf = VK_F10, g_keyNx = VK_F11; static char g_keyTfN[8] = "F10", g_keyNxN[8] = "F11";      // the key that transforms / changes back, the key that picks the next form
 // The Titan's letter keys are places on the keyboard, not letters: a French (AZERTY) keyboard walks with Z Q S D, a German one is right as well. 'W' here means "the key where a US keyboard has W".
 static int LayoutVk(int vk) {
@@ -210,13 +211,20 @@ static int NativeGroup(int type) { if (g_native && g_nativeBad != type) for (con
 static volatile LONG g_shifterType = 741;                      // 0: spawn.txt decides (the Eren); otherwise the type picked with "shifter <name>" / F11
 static uint8_t* g_tfEren = nullptr;                          // the Titan form created by the transformation
 static uint8_t* g_spawned = nullptr;                         // the character the last spawn produced
-// A character that is one of "my" Titan forms: every Eren (740 / 741), plus the character the mod itself created when another shifter type is chosen.
-// (A natural Armored Titan of the mission is NOT one of mine, so it keeps its AI.)
-static bool IsShifterChar(uint8_t* ch, uint16_t t) {
+// The KIND of a character: every Eren (740 / 741), plus the character the mod itself created when another shifter type is chosen.
+// This says nothing about WHOSE character it is: the mission's own Eren (the ally who fights beside the player) is of this kind too.
+static bool IsShifterKind(uint8_t* ch, uint16_t t) {
     if (t == 741 || t == 740) return true;
     return g_shifterType && t == (uint16_t)g_shifterType && (ch == g_spawned || ch == g_tfEren || ch == g_atkEren);
 }
-static volatile LONG g_passive = 1;   // 1: every Titan form of mine (Eren 740 / 741, or the chosen shifter) is made to forget its target before each update
+static bool ModOwns(uint8_t* ch);   // defined after g_tfBusy: the Titan form the mod itself made and is responsible for
+static bool ScoutShielded();        // defined after g_tfBusy: the Scout is protected only while a transformation is being made, runs or ends
+static void StaggerHold(uint8_t* ch);   // defined with the damage system: a Titan whose posture is broken forgets his target
+// A character that is one of "my" Titan forms: of that kind AND made by the mod. Only these are made passive (target forgotten every frame, see g_passive).
+// The mission's own Eren and its natural Titans (an Armored Titan, Annie, Reiner's fight in chapter 7) are NOT mine, so they keep their AI: it used to be broken
+// for every Eren the moment the mod was loaded, because the kind alone decided.
+static bool IsShifterChar(uint8_t* ch, uint16_t t) { return IsShifterKind(ch, t) && ModOwns(ch); }
+static volatile LONG g_passive = 1;   // 1: every Titan form the mod itself made (IsShifterChar; never the mission's own Eren or Titans) is made to forget its target before each update
 static volatile LONG g_protect = 1;   // 1: the player's Scout is refilled to full health each update
 static volatile LONG g_clears = 0, g_clearFaults = 0, g_refills = 0;
 
@@ -390,7 +398,7 @@ static void UpdateHook(void* character, float dt) {
         __try {
             const uint16_t t = *(uint16_t*)(ch + 0x44);
             if (IsShifterChar(ch, t) && *(uint8_t**)(ch + 0xb00)) NoteEren(ch, *(uint8_t**)(ch + 0xb00));
-            if (g_watch && !IsShifterChar(ch, t)) {
+            if (g_watch && !IsShifterKind(ch, t)) {
                 uint8_t* tg = *(uint8_t**)(ch + 0xb10); uint8_t* wc = *(uint8_t**)(ch + 0xb00);
                 if (tg && wc) {
                     const float dx = *(float*)(tg + 0x60) - *(float*)(ch + 0x60), dz = *(float*)(tg + 0x68) - *(float*)(ch + 0x68);
@@ -398,6 +406,7 @@ static void UpdateHook(void* character, float dt) {
                 }
             }
             if (g_passive && IsShifterChar(ch, t) && !(ch == g_atkEren && g_runOn)) ClearTarget(ch);
+            StaggerHold(ch);
             if (g_erenGod && ch == g_atkEren) {                // the driven Eren cannot be killed: his HP gauge (kind 0) stays full
                 uint8_t* ctl = *(uint8_t**)(ch + 0xb00);
                 uint8_t* g = ctl ? *(uint8_t**)(ctl + 0x360) : nullptr;
@@ -406,13 +415,15 @@ static void UpdateHook(void* character, float dt) {
                     for (int i = 0; i < 10; i++) if (*(g + 0x1ce8 + i * 0x2c) == 0) { *(float*)(g + 0x1cc0 + i * 0x2c) = *(float*)(g + 0x1cc4 + i * 0x2c); break; }
             }
             if (g_protect && (*(uint64_t*)(ch + 0x90) & 2)) {
+                const bool shield = ScoutShielded();                              // only while a transformation is being made, runs or ends: as a human the Scout takes damage and can die
                 const uint32_t hp = *(uint32_t*)(ch + 0xc8), mx = *(uint32_t*)(ch + 0xd0);
-                if (hp > 0 && hp < mx) { *(uint32_t*)(ch + 0xc8) = mx; InterlockedIncrement(&g_refills); }
+                if (shield && hp > 0 && hp < mx) { *(uint32_t*)(ch + 0xc8) = mx; InterlockedIncrement(&g_refills); }
                 uint8_t* ctl = *(uint8_t**)(ch + 0xb00);
                 uint8_t* rec = ctl ? *(uint8_t**)(ctl + 0x2f0) : nullptr;       // the real hp source of a non-gauge character (section 40)
-                if (rec && *(float*)(rec + 0x3c) > 0.f) {                        // while transformed no single hit can reach zero; afterwards he is simply at full health
+                if (rec && *(float*)(rec + 0x3c) > 0.f) {                        // while transformed no single hit can reach zero
                     float* cur = (float*)(rec + 0x3c); const float full = *(float*)(rec + 0x38);
-                    if (g_drive && ch == g_playerChar) *cur = full * 5000.f; else if (*cur != full) *cur = full;
+                    if (shield) { if (g_drive && ch == g_playerChar) *cur = full * 5000.f; else if (*cur != full) *cur = full; }
+                    else if (full > 0.f && *cur > full) *cur = full;             // a human again: only the inflated value of the transformation is taken back, his health is otherwise left to the game
                 }
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {}
@@ -1514,9 +1525,7 @@ static void InstallGates() {
     g_rootOrig = (RootFn)(pg + 0xE80); if (memcmp((const void*)s9, e9, 7) || (s9 & 7)) Log("root gate NOT installed: unexpected code at exe+0x%llx", (unsigned long long)kRvaRoot); else g_rootHooked = PatchJmp(s9, pg + 0xEC0, &g_rootOrigQ);
     Log("gates: root motion %s", g_rootHooked ? "follows the drawn figure" : "NOT corrected");
     InstallKillCredit(pg); InstallOutOfMap(pg);
-#ifndef TITAN_RELEASE
-    InstallEars(pg);        // the ears (NOTES 75): never run in the game yet, so not in the public file
-#endif
+    InstallEars(pg);        // the ears (NOTES 75): also in the public file, so that the sound does not cut out or go quiet while you are a Titan. TitanShift.ini Ears=0 gives the game's own ears back
     Log("gates: the form's kills %s", g_killHooked ? "count for you" : "are NOT counted");
     g_padHooked = PadSlot(true); BlurInstall(pg + 0xF00);
     Log("gates: controllers %s", g_padHooked ? "drive the Titan too" : "NOT installed");
@@ -2638,9 +2647,106 @@ static uint32_t RoarState(int group) {                       // the great roar o
     return small_;
 }
 
-// What was thrown needs its time to get there: the Titan it is meant for goes down when it arrives.
-struct Fly { uint8_t* c; DWORD at; uint16_t type; float d; }; static Fly g_fly[32] = {}; static int g_flyN = 0;
-static bool FlyAdd(uint8_t* c, float d) { for (int i = 0; i < g_flyN; i++) if (g_fly[i].c == c) return false; if (g_flyN >= 32) return false; g_fly[g_flyN++] = { c, GetTickCount() + (DWORD)(std::min)(2000.f, d / 14.f), *(uint16_t*)(c + 0x44), d }; return true; }      // 140 m/s
+// ---------------------------------------------------------------- what the form's blows do to a Titan: health and posture (this replaces BlowsToKill)
+// A Titan the form strikes loses health (a share of his own maximum) and posture (a gauge from 0 to 100). When the posture is full he is STAGGERED for kStaggerMs: his AI is shut off (he forgets his target every frame,
+// StaggerHold) and ANY blow that reaches him in that time brings him down. A Titan whose health is used up goes down as well, so a blow that is strong enough kills at once with no stagger at all (every blow of the
+// Colossal Titan; the blast of his transformation is a kill of its own, strike.inc). TitanShift.ini scales both: DamageMultiplier and StunMultiplier (1 = 100 %, 0.5 = 50 %, 2 = 200 %).
+// The game's own damage and stun numbers for these blows are NOT in reach of the mod: the form's blows are found by the mod (StrikeAround) and never resolved by the game, so there is no game number to read for them.
+// The values in kPower are the mod's own, per form and kind of move; health is a share of the victim's OWN maximum, so a small Titan and a large one fall in the game's own proportion.
+struct Power { int type; float dmg[3], stun[3]; };       // by kind of move: 1 light, 2 heavy, 3 special
+static const Power kPower[] = {
+    { 741, { 0.12f, 0.26f, 0.45f }, { 34.f, 60.f, 100.f } },     // Attack Titan: three light blows or two heavy ones break the posture, one special blow does
+    { 710, { 0.15f, 0.32f, 0.55f }, { 40.f, 70.f, 100.f } },     // Armored: heavier
+    { 700, { 2.f, 2.f, 2.f }, { 100.f, 100.f, 100.f } },         // Colossal: every blow is worth more than any Titan's health, he never needs a stagger
+    { 720, { 0.11f, 0.24f, 0.42f }, { 34.f, 58.f, 100.f } },     // Female
+    { 730, { 0.12f, 0.26f, 0.48f }, { 34.f, 60.f, 100.f } },     // Beast
+    { 750, { 0.09f, 0.20f, 0.36f }, { 30.f, 52.f, 90.f } },      // Ymir
+    { 760, { 0.08f, 0.18f, 0.32f }, { 28.f, 50.f, 85.f } },      // Cart
+    { 780, { 0.13f, 0.28f, 0.50f }, { 36.f, 62.f, 100.f } },     // War Hammer
+    { 790, { 0.09f, 0.20f, 0.36f }, { 30.f, 52.f, 90.f } },      // Jaw
+};
+static void BlowPower(uint8_t* me, float* dmg, float* stun) {        // the blow that is being played: its health and posture value before the multipliers
+    const int ty = BaseOf((int)*(uint16_t*)(me + 0x44)), k = (std::max)(1, (std::min)(3, (int)g_run.kind)) - 1;
+    const Power* p = &kPower[0]; for (const Power& q : kPower) if (q.type == ty) p = &q;
+    *dmg = p->dmg[k]; *stun = p->stun[k];
+}
+static const DWORD kStaggerMs = 8000;                          // how long a broken posture lasts
+static const float kPostureHold = 3.f, kPostureRecover = 20.f; // posture stays as it is for 3 s after a blow, then recovers 20 points a second
+struct Posture { uint8_t* c; uint16_t type; LONG blow; float stun; DWORD hitAt, until; };
+static Posture g_post[32]; static volatile DWORD g_stgAny = 0; // g_stgAny: until when some Titan is staggered (the hook of every character looks only while that lasts)
+static Posture* PostureOf(uint8_t* c) {                        // the posture record of this Titan (a new one if he has none; records of Titans left alone for 20 s are free again)
+    const DWORD now = GetTickCount(); const uint16_t ty = *(uint16_t*)(c + 0x44); Posture* spare = nullptr;
+    for (Posture& p : g_post) {
+        const bool live = p.c && ((DWORD)(now - p.hitAt) < 20000u || (LONG)(p.until - now) > 0);
+        if (live && p.c == c && p.type == ty) return &p;
+        if (!live && !spare) spare = &p;
+    }
+    static unsigned next = 0; if (!spare) spare = &g_post[next++ % 32u];      // all in use: one gives way
+    spare->c = c; spare->type = ty; spare->blow = -1; spare->stun = 0.f; spare->hitAt = now; spare->until = 0; return spare;
+}
+static bool Staggered(uint8_t* c) {
+    const DWORD now = GetTickCount(); const uint16_t ty = *(uint16_t*)(c + 0x44);
+    for (const Posture& p : g_post) if (p.c == c && p.type == ty && (LONG)(p.until - now) > 0) return true;
+    return false;
+}
+static void StaggerHold(uint8_t* ch) {                         // before the game's own update of every character: a staggered Titan has no target, so he starts no blow and walks at nobody
+    if ((LONG)(g_stgAny - GetTickCount()) <= 0) return;
+    if (Staggered(ch)) ClearTarget(ch);
+}
+// The game's own health of a character: the gauge of the ones that have one (ctl+0x1F4 bit 11), else the record at ctl+0x2F0 (+0x3C now, +0x38 full): the same sources HealthTick and KillChar use.
+static bool HpOf(uint8_t* c, float** cur, float** mx) {
+    __try {
+        uint8_t* ctl = *(uint8_t**)(c + 0xb00); if (!ctl) return false;
+        if (*(uint32_t*)(ctl + 0x1f4) & 0x800) {
+            uint8_t* g = *(uint8_t**)(ctl + 0x360); if (!g) return false;
+            for (int i = 0; i < 10; i++) if (*(g + 0x1ce8 + i * 0x2c) == 0) { *cur = (float*)(g + 0x1cc0 + i * 0x2c); *mx = (float*)(g + 0x1cc4 + i * 0x2c); return **mx > 1.f && **cur > 0.f; }
+            return false;
+        }
+        uint8_t* rec = *(uint8_t**)(ctl + 0x2f0); if (!rec) return false;
+        *cur = (float*)(rec + 0x3c); *mx = (float*)(rec + 0x38); return **mx > 1.f && **cur > 0.f;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+static bool CanFall(uint8_t* c) {                              // false: one the game does not let die (Slay refuses him as well): his blows do nothing to him, no health, no posture
+    __try { uint8_t* ctl = *(uint8_t**)(c + 0xb00); uint8_t* rec = ctl ? *(uint8_t**)(ctl + 0x2f0) : nullptr; return rec && !(*(uint32_t*)(rec + 0xb8) & 0x100); } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+// One blow on one Titan. once: a blow strikes on every frame of its window, so only the first frame of a blow counts for him. Returns 0 nothing (cannot be hurt, or this blow has counted already), 1 hurt,
+// 2 posture broken (staggered now), 3 goes down. *share = the part of his maximum health the blow took (1 when he goes down).
+static int HitTitan(uint8_t* c, float dmg, float stun, bool once, float* share) {
+    *share = 0.f;
+    if (!CanFall(c)) return 0;
+    const DWORD now = GetTickCount(); Posture* p = PostureOf(c);
+    if (once) { if (p->blow == g_blowId) return 0; p->blow = g_blowId; }
+    if ((LONG)(p->until - now) > 0) { if (SlayByForm(c)) { p->c = nullptr; *share = 1.f; return 3; } return 0; }      // posture broken: any blow brings him down
+    float* cur = nullptr; float* mx = nullptr; bool lethal = false;
+    if (HpOf(c, &cur, &mx)) {
+        const float d = dmg * g_dmgMul, left = *cur / *mx;
+        __try { if (left - d <= 0.01f) lethal = true; else { *cur = (left - d) * *mx; *share = d; } } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    if (lethal) { if (SlayByForm(c)) { p->c = nullptr; *share = 1.f; return 3; } return 0; }                          // health used up: he goes down without any stagger
+    const float idle = (now - p->hitAt) * 0.001f - kPostureHold; if (idle > 0.f) p->stun = (std::max)(0.f, p->stun - idle * kPostureRecover);
+    p->hitAt = now; p->stun += stun * g_stunMul;
+    if (p->stun >= 100.f) { p->stun = 0.f; p->until = now + kStaggerMs; g_stgAny = p->until; return 2; }
+    return 1;
+}
+static void StaggerFx(uint8_t* c) {                            // the look of a broken posture: a flash at his head and steam rising along his body (the game's own effects, as at the end of a transformation)
+    __try {
+        const float* p = (const float*)(c + 0x60); float h = *(float*)(c + 0x30); if (!(h > 300.f && h < 20000.f)) h = 1500.f; const float S = h / 2200.f; static const int steam[3] = { 1031, 1033, 1034 };
+        EffAsk(1083, p[0], p[1] + 0.85f * h, p[2], 0.f, 1.0f * S, 0, 5000);
+        for (int i = 0; i < 3; i++) EffAsk(steam[i], p[0] + StR(-0.10f, 0.10f) * h, p[1] + h * (0.30f + 0.25f * i), p[2] + StR(-0.10f, 0.10f) * h, StR(0.f, 6.f), 0.55f * S, (DWORD)(i * 120), 3000);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+// What one blow (or one throw, on arrival) does to one Titan, with its show and its line in the log. Returns true when it counted.
+static bool BlowOn(uint8_t* me, uint8_t* c, const float (*by)[3], int bn, float big, float dist, const char* what, float dmg, float stun, bool once) {
+    float share = 0.f; const uint32_t hp = *(uint32_t*)(c + 0xc8); const int r = HitTitan(c, dmg, stun, once, &share);
+    if (r == 0) return false;
+    HitShow(c, by, bn, r == 3 ? big : (std::max)(0.7f, big * 0.8f), share > 0.f ? share : 0.12f);
+    if (r == 2) StaggerFx(c);
+    Log("attack: %s - Titan %p (type %u, hp %u) %.0f m away: %s", what, c, (unsigned)*(uint16_t*)(c + 0x44), hp, dist / 100.f, r == 3 ? "goes down" : r == 2 ? "posture broken, staggered" : "hurt");
+    return true;
+}
+// What was thrown needs its time to get there: the Titan it is meant for takes the blow when it arrives (health and posture as any blow, see above).
+struct Fly { uint8_t* c; DWORD at; uint16_t type; float d, dmg, stun; }; static Fly g_fly[32] = {}; static int g_flyN = 0;
+static bool FlyAdd(uint8_t* c, float d, float dmg, float stun) { for (int i = 0; i < g_flyN; i++) if (g_fly[i].c == c) return false; if (g_flyN >= 32) return false; g_fly[g_flyN++] = { c, GetTickCount() + (DWORD)(std::min)(2000.f, d / 14.f), *(uint16_t*)(c + 0x44), d, dmg, stun }; return true; }      // 140 m/s
 static void FlyTick(uint8_t* me) {
     if (!g_flyN) return; const DWORD now = GetTickCount();
     for (int k = 0; k < g_flyN; ) {
@@ -2649,21 +2755,14 @@ static void FlyTick(uint8_t* me) {
         __try {                                                 // only if he still stands in one of the game's lists
             uint8_t* pool = *(uint8_t**)(me + 0xae0);
             for (int li = 0; pool && li < 2; li++) { uint8_t* l = *(uint8_t**)(pool + 8 * li); if (!l) continue; const uint64_t cnt = *(uint64_t*)(l + 0xaf0); if (cnt > 350) continue;
-                for (uint64_t i = 0; i < cnt; i++) if (*(uint8_t**)(l + 8 * i) == f.c) { uint8_t* ctl = *(uint8_t**)(f.c + 0xb00); if (*(uint16_t*)(f.c + 0x44) == f.type && ctl && *(uintptr_t*)ctl == g_base + kRvaControllerVt && *(f.c + 0x20b) == 1 && SlayByForm(f.c)) { HitShow(f.c, nullptr, 0, FormH() / 1500.f, false); Log("attack: the throw arrives - Titan %p (type %u) %.0f m away goes down", f.c, (unsigned)f.type, f.d / 100.f); } li = 2; break; } }
+                for (uint64_t i = 0; i < cnt; i++) if (*(uint8_t**)(l + 8 * i) == f.c) { uint8_t* ctl = *(uint8_t**)(f.c + 0xb00); if (*(uint16_t*)(f.c + 0x44) == f.type && ctl && *(uintptr_t*)ctl == g_base + kRvaControllerVt && *(f.c + 0x20b) == 1) BlowOn(me, f.c, nullptr, 0, FormH() / 1500.f, f.d, "the throw arrives", f.dmg, f.stun, false); li = 2; break; } }
         } __except (EXCEPTION_EXECUTE_HANDLER) {}
     }
-}
-// With BlowsToKill above 1 a Titan takes one count per blow (a blow strikes on every frame of its window, so the counts are kept per blow, g_blowId); the count of a Titan not hit for 20 s starts again.
-struct BlowHit { uint8_t* c; LONG blow; int n; DWORD at; }; static BlowHit g_bh[64]; static unsigned g_bhNext = 0;
-static bool BlowTakes(uint8_t* c, bool* fresh, int* n) {          // true: he has taken as many blows as the ini asks for; *fresh: this is the first frame of this blow for him
-    const DWORD now = GetTickCount(); BlowHit* b = nullptr; for (BlowHit& e : g_bh) if (e.c == c && (DWORD)(now - e.at) < 20000u) { b = &e; break; }
-    if (!b) { b = &g_bh[g_bhNext++ & 63u]; b->c = c; b->blow = -1; b->n = 0; }
-    *fresh = b->blow != g_blowId; if (*fresh) { b->blow = g_blowId; b->n++; } b->at = now; *n = b->n; return b->n >= g_blowsToKill;
 }
 // Strikes what a blow reaches at this moment; called on every frame of its hit window, so a Titan he runs or swings past is hit too. Returns how many went down.
 // mode 0: in front of him within reach, or touched by a hand or a foot; 1: the first Titan along the heading; 2: everything around him; 3: a hail of stones, everything in a wedge along the heading; 4: as 1, but thrown (it flies there).
 static int StrikeAround(uint8_t* me, float reach, int mode, const float* head) {
-    int n = 0; const float big = FormH() / 1500.f; float bone[4][3]; int bn = 0;
+    int n = 0; const float big = FormH() / 1500.f; float bone[4][3]; int bn = 0; float pd = 0.f, ps = 0.f; BlowPower(me, &pd, &ps);      // pd / ps: the health and posture this blow takes (kPower)
     __try {
         const float* mp = (const float*)(me + 0x60); const float* mf = (const float*)(me + 0x70);
         float fx = mf[0], fz = mf[2]; const float fl = sqrtf(fx * fx + fz * fz); if (fl > 0.01f) { fx /= fl; fz /= fl; }
@@ -2687,21 +2786,12 @@ static int StrikeAround(uint8_t* me, float reach, int mode, const float* head) {
                     hit = d <= reach && fabsf(dy) < 2500.f && (d <= reach * 0.45f || co >= 0.2f);
                     for (int k = 0; k < bn && !hit; k++) { const float bx = bone[k][0] - tx, bz = bone[k][2] - tz, by = bone[k][1] - ty, r = 450.f * big; hit = bx * bx + bz * bz < r * r && by > -400.f && by < 1700.f; }
                 }
-                const uint32_t hp = *(uint32_t*)(c + 0xc8);
-                if (hit && mode == 3) { if (FlyAdd(c, d)) { n++; Log("attack: thrown at Titan %p (type %u) %.0f m away", c, (unsigned)*(uint16_t*)(c + 0x44), d / 100.f); } }
-                else if (hit) {
-                    bool fresh = true, dead = true; int nb = 1; if (g_blowsToKill > 1) dead = BlowTakes(c, &fresh, &nb);
-                    if (dead && SlayByForm(c)) { n++; HitShow(c, bn ? bone : nullptr, bn, big); Log("attack: hit - Titan %p (type %u, hp %u) %.0f m away goes down", c, (unsigned)*(uint16_t*)(c + 0x44), hp, d / 100.f); }
-                    else if (!dead && fresh) { n++; HitShow(c, bn ? bone : nullptr, bn, big, 1.f / (float)g_blowsToKill); Log("attack: hit - Titan %p (type %u) %.0f m away, blow %d of %ld", c, (unsigned)*(uint16_t*)(c + 0x44), d / 100.f, nb, (long)g_blowsToKill); }
-                }
+                if (hit && mode == 3) { if (FlyAdd(c, d, pd, ps)) { n++; Log("attack: thrown at Titan %p (type %u) %.0f m away", c, (unsigned)*(uint16_t*)(c + 0x44), d / 100.f); } }
+                else if (hit) { if (BlowOn(me, c, bn ? bone : nullptr, bn, big, d, "hit", pd, ps, true)) n++; }
             }
         }
-        if (first && mode == 4) { if (FlyAdd(first, firstD)) { n++; Log("attack: thrown at Titan %p (type %u) %.0f m away", first, (unsigned)*(uint16_t*)(first + 0x44), firstD / 100.f); } }
-        else if (first) {
-            bool fresh = true, dead = true; int nb = 1; if (g_blowsToKill > 1) dead = BlowTakes(first, &fresh, &nb);
-            if (dead && SlayByForm(first)) { n++; HitShow(first, nullptr, 0, big); Log("attack: shot - Titan %p (type %u) %.0f m away goes down", first, (unsigned)*(uint16_t*)(first + 0x44), firstD / 100.f); }
-            else if (!dead && fresh) { n++; HitShow(first, nullptr, 0, big, 1.f / (float)g_blowsToKill); Log("attack: shot - Titan %p (type %u) %.0f m away, blow %d of %ld", first, (unsigned)*(uint16_t*)(first + 0x44), firstD / 100.f, nb, (long)g_blowsToKill); }
-        }
+        if (first && mode == 4) { if (FlyAdd(first, firstD, pd, ps)) { n++; Log("attack: thrown at Titan %p (type %u) %.0f m away", first, (unsigned)*(uint16_t*)(first + 0x44), firstD / 100.f); } }
+        else if (first) { if (BlowOn(me, first, nullptr, 0, big, firstD, "shot", pd, ps, true)) n++; }
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
     return n;
 }
@@ -3653,6 +3743,27 @@ static void RemoveInputHook() {
     Log("input hook removed");
 }
 
+// Is this character standing in a state of that motion bank right now? (the node the character's motion machine is in lies inside the bank's node array)
+static bool InBank(uint8_t* ch, uint8_t* nodes, size_t n) {
+    __try {
+        uint8_t* ctl = *(uint8_t**)(ch + 0xb00); uint8_t* comp = ctl ? *(uint8_t**)(ctl + 0x2d0) : nullptr; uint8_t* nd = comp ? *(uint8_t**)(comp + 0x20) : nullptr;
+        return nd && nd >= nodes && nd < nodes + n * 0x140;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+// Diagnostic only (changes nothing). LocoStart closes the AI's step / turn / attack transitions in the motion bank of the form's group while the form is driven. A bank belongs to the
+// GROUP, not to one character: every other character that uses the same bank (the mission's own Eren, for one) has those transitions closed too, and so stands still until the form changes back.
+// This writes down which other characters are in that bank at the start of a drive, so a report can tell whether that is what happens.
+static void LogBankSharing(const std::vector<Char>& v, uint8_t* form) {
+    const int group = g_winGroup; if (group < 0) return;                  // set by LocoStart only when it really closed transitions in a bank
+    size_t n = 0; uint8_t* nodes = BankNodes(group, &n); if (!nodes || !n) return;
+    int others = 0;
+    for (const Char& c : v) {
+        if (c.b == form || c.ctlVt != kRvaControllerVt || !InBank(c.b, nodes, n)) continue;
+        others++; Log("walk control: %p (type %u, team %u) stands in the same motion bank (group %d): its AI transitions are closed while you drive", c.b, (unsigned)CharType(c.b), (unsigned)c.team, group);
+    }
+    if (!others) Log("walk control: no other character stands in motion group %d right now", group);
+}
+
 // Drive mode on: the newest type-741 Eren becomes the controlled character and the camera follows him.
 static void DriveOn(uint8_t* only = nullptr) {
     if (!g_inputHooked) { Log("drive: the input hook is not installed"); return; }
@@ -3661,7 +3772,7 @@ static void DriveOn(uint8_t* only = nullptr) {
     if (!p) { Log("drive: no player found (%zu characters updating)", v.size()); return; }
     const Char* eren = nullptr;
     for (const Char& c : v) {
-        if (!IsShifterChar(c.b, CharType(c.b)) || IsCorpse(c.b) || c.hp == 0 || c.ctlVt != kRvaControllerVt) continue;
+        if (!IsShifterKind(c.b, CharType(c.b)) || IsCorpse(c.b) || c.hp == 0 || c.ctlVt != kRvaControllerVt) continue;
         if (only && c.b != only) continue;
         if (!eren || c.b > eren->b) eren = &c;
     }
@@ -3687,6 +3798,7 @@ static void DriveOn(uint8_t* only = nullptr) {
     if (g_driveTeam >= 0) g_savedTeam = SetTeam(eren->b, g_driveTeam);
     g_follow = eren->b;
     LocoStart((int)CharType(eren->b));
+    LogBankSharing(v, eren->b);
     InterlockedExchange(&g_drive, 1);
     Log("drive: ON. Eren %p (ctl %p type %u, team %d -> %d), Scout %p (ctl %p type %u) frozen%s, camera on Eren. WASD move, Shift run, F9 off",
         eren->b, ectl, (unsigned)g_driveType, g_savedTeam, g_driveTeam, p->b, pctl, (unsigned)g_playerType, g_drivePin ? ", pinned to the Eren" : "");
@@ -3713,6 +3825,22 @@ static void DriveOff() {
 // (camera, WASD, the Scout pinned to him and frozen) and the Titan keeps no target, so he never attacks. Pressing F10 again reverts: drive mode ends,
 // the Scout is put on the ground in front of the Eren and the Eren is killed (hp 0; if he is still there after 6 s he is moved far away).
 static volatile LONG g_tfBusy = 0, g_autoPreload = 1;
+// Is this character a Titan form that THE MOD made (and so may make passive)? It is tied to the life of the form and to nothing older: the game hands out character slots again,
+// so a pointer remembered from an earlier transformation (g_spawned, g_atkEren, g_driveChar are never cleared) can end up being the mission's own Eren later on.
+//   g_tfEren while a transformation is building him, running or ending (g_tfBusy / g_transformed): set when he has a controller, cleared whenever he is gone (TransformOff / TransformLost / TransformAbort).
+//     A failed start leaves g_tfEren behind, so it only counts while one of the two flags is up.
+//   g_spawned while a transformation is being built (g_tfBusy): the new character from the moment it is allocated until g_tfEren takes over
+//   the driven form while drive mode is on (the development keys can drive any Eren)
+//   the body left behind after changing back (corpse.inc)
+static bool ModOwns(uint8_t* ch) {
+    if (!ch) return false;
+    if (ch == g_tfEren && (g_transformed || g_tfBusy)) return true;
+    if (g_tfBusy && ch == g_spawned) return true;
+    if (g_drive && (ch == g_driveChar || ch == g_atkEren)) return true;
+    return IsCorpse(ch);
+}
+// The Scout may not die while he is parked behind his Titan: from the first second of a transformation (the bite, the light) until he is back on the ground. As a human he is an ordinary soldier.
+static bool ScoutShielded() { return g_tfBusy || g_transformed || g_drive; }
 static LONG g_hideDefault = 0;                       // cm below the Titan for the parked Scout (0 = on the ground; script command hide <cm>). Held in the AIR he counts as falling and the game blacks the screen out and respawns him far away (NOTES 43b)
 static int g_scoutTeamSaved = -1;                    // the Scout's team before the transformation (he joins the Titans' team meanwhile, so nothing attacks him)
 static uint8_t* g_plSeen = nullptr;
@@ -3727,7 +3855,7 @@ static bool ErenAlive(uint8_t* e) {
 // The Eren still exists as a character (the game rebuilds his controller about 20-30 s after the spawn: ctl is 0 for a few seconds, then a new one appears).
 static bool ErenPresent(uint8_t* e) {
     __try {
-        return e && *(uintptr_t*)(e + 0x8d0) == g_base + kRvaComponentVt && *(uint32_t*)(e + 0xc8) > 0 && IsShifterChar(e, *(uint16_t*)(e + 0x44)) && !(*(uint64_t*)(e + 0x90) >> 63);
+        return e && *(uintptr_t*)(e + 0x8d0) == g_base + kRvaComponentVt && *(uint32_t*)(e + 0xc8) > 0 && IsShifterKind(e, *(uint16_t*)(e + 0x44)) && !(*(uint64_t*)(e + 0x90) >> 63);
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
@@ -3763,6 +3891,10 @@ static void Card(const char* title, const char* sub, int ix, int n, DWORD ms);
 static volatile LONG g_cardWait = 0; static char g_hintBuf[48];
 static void ArmScript(int mode) { if (g_armMode) Log("arm: mode %ld had %ld frames, %ld faults", g_armMode, g_armFrames, g_armFaults); if (mode <= 0) { g_armMode = 0; return; } std::vector<Char> v = Collect(); const Char* p = FindPlayer(v); if (p) ArmStart(p->b, mode); Log("arm: mode %d", mode); }
 static void FaceCam(bool on) { std::vector<Char> v = Collect(); const Char* p = FindPlayer(v); if (on && p) SceneGo(1, p->b, 741, 1500.f); else SceneEnd(); }
+static void FormSave(const char* name) {                     // the form picked is kept in TitanShift.ini (key Form) for the next start of the game
+    char ini[MAX_PATH + 40]; strcpy_s(ini, DataPath("TitanShift.ini"));
+    if (!WritePrivateProfileStringA("TitanShift", "Form", name, ini)) Log("settings: could not save the form to %s", ini);
+}
 static void SelectShifter(const char* name) {
     if (g_transformed) { Log("shifter: change back first (F10)"); char t[96]; _snprintf_s(t, sizeof(t), _TRUNCATE, "Press %s, then %s picks another Titan", g_keyTfN, g_keyNxN); Card("CHANGE BACK FIRST", g_padUi ? "Press both sticks in, then pick another Titan" : t, 0, 0, 1800); return; }
     const int n = (int)(sizeof(kShifters) / sizeof(kShifters[0]));
@@ -3770,7 +3902,7 @@ static void SelectShifter(const char* name) {
     if (!_stricmp(name, "next") || !_stricmp(name, "prev")) { for (int i = 0; i < n; i++) if (kShifters[i].type == (g_shifterType ? g_shifterType : 741)) ix = (i + (name[0] == 'p' ? n - 1 : 1)) % n; if (ix < 0) ix = 0; }
     else for (int i = 0; i < n; i++) if (!_stricmp(name, kShifters[i].name)) ix = i;
     if (ix < 0) { Log("shifter: unknown name '%s'", name); return; }
-    g_shifterType = kShifters[ix].type;
+    g_shifterType = kShifters[ix].type; FormSave(kShifters[ix].name);
     InterlockedExchange(&g_preloadOk, 0); g_plTry = 0;           // the new form's models and animation sets have to be loaded
     Log("shifter: the next transformation creates the %s (type %d). Its resources load in the background (about 10 s).", kShifters[ix].name, (int)g_shifterType);
     char t[160]; _snprintf_s(t, sizeof(t), _TRUNCATE, "Titan mod: %s becomes the %s (%s = next form)", g_keyTfN, kShifters[ix].name, g_keyNxN); Cue(0, ix, t);
@@ -4088,7 +4220,7 @@ static int PanelRows(int type, PanelRow* r, int cap, int fam, int* na) { type = 
 }
 static DWORD WINAPI PanelThread(LPVOID) {
     FxCtx c; c.wnd = CreateWindowExA(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, "STATIC", "", WS_POPUP, 0, 0, 16, 16, nullptr, nullptr, GetModuleHandleA(nullptr), nullptr);
-    int type = 0, lw = 0, lh = 0, hot = -2, fam = 0, la = -1, lx = 0, ly = 0, lcw = 0, lch = 0; bool redrew = true; LONG wpn = 0; float al = 0.f, dim = 1.f; bool shown = false; DWORD act = GetTickCount();      // dim: the panel stays quiet (60 %) while no move was played for a while
+    int type = 0, lw = 0, lh = 0, hot = -2, fam = 0, la = -1, lx = 0, ly = 0, lcw = 0, lch = 0, lhp = -1; bool redrew = true; LONG wpn = 0; float al = 0.f, dim = 1.f; bool shown = false; DWORD act = GetTickCount();      // dim: the panel stays quiet (60 %) while no move was played for a while
     while (!g_panelQuitReq) {
         PumpMsgs();
         __try {
@@ -4096,10 +4228,11 @@ static DWORD WINAPI PanelThread(LPVOID) {
             al += on ? 0.12f : -0.25f; al = al > 1.f ? 1.f : al < 0.f ? 0.f : al;
             if (al <= 0.f || !FxTarget(&W, &H, &org)) { if (shown) { ShowWindow(c.wnd, SW_HIDE); shown = false; } Sleep(120); continue; }
             uint8_t* me = g_driveChar; const int ty = me ? (int)*(uint16_t*)(me + 0x44) : type, ht = (int)g_moveHot;
-            const int fm = (int)g_padUi; const LONG wp = g_wpn; if (ty != type || W != lw || H != lh || ht != hot || fm != fam || wp != wpn) { wpn = wp;
-                act = GetTickCount(); PanelRow r[kMoves + 4]; int na = 0; const int n = PanelRows(ty, r, kMoves + 4, fm, &na); const char* nm = "TITAN"; for (int i = 0; i < (int)(sizeof(kShifters) / sizeof(kShifters[0])); i++) if (kShifters[i].type == ty) nm = kShifters[i].title;
-                PanelLay L; PanelLayout(H, nm, r, na, n - na, L); if (!FxDib(c, L.w, L.h)) { Sleep(500); continue; }
-                PanelDraw(c, L, nm, r, na, n - na, ht); if (g_fxDump && (ty != type || fm != fam)) FxWriteBmp(c, 80 + ty / 10 % 10); type = ty; lw = W; lh = H; hot = ht; fam = fm; redrew = true;
+            const int fm = (int)g_padUi; const LONG wp = g_wpn; const int hpc = g_hpOn ? (std::max)(0, (std::min)(100, (int)(g_hpFrac * 100.f + 0.5f))) : 100; /* a change of the health alone does not wake the panel from its quiet state (only a move, a form or a size does) */ const bool moved = ty != type || W != lw || H != lh || ht != hot || fm != fam || wp != wpn; if (moved || hpc != lhp) { wpn = wp;
+                if (moved) act = GetTickCount(); PanelRow r[kMoves + 4]; int na = 0; const int n = PanelRows(ty, r, kMoves + 4, fm, &na); const char* nm = "TITAN"; for (int i = 0; i < (int)(sizeof(kShifters) / sizeof(kShifters[0])); i++) if (kShifters[i].type == ty) nm = kShifters[i].title;
+                char hpTxt[24]; _snprintf_s(hpTxt, sizeof(hpTxt), _TRUNCATE, "TITAN HP:%d%%", hpc);
+                PanelLay L; PanelLayout(H, nm, r, na, n - na, L, hpTxt); if (!FxDib(c, L.w, L.h)) { Sleep(500); continue; }
+                PanelDraw(c, L, nm, r, na, n - na, ht, hpTxt); if (g_fxDump && (ty != type || fm != fam)) FxWriteBmp(c, 80 + ty / 10 % 10); type = ty; lw = W; lh = H; hot = ht; fam = fm; lhp = hpc; redrew = true;
             }
             dim += ((GetTickCount() - act > 9000 ? 0.6f : 1.f) - dim) * 0.08f; BLENDFUNCTION bf = { AC_SRC_OVER, 0, (BYTE)(255.f * al * dim), AC_SRC_ALPHA }; POINT dst = { org.x + (int)(W * 0.992f) - c.w, org.y + (int)(H * 0.975f) - c.h }, src = { 0, 0 }; SIZE sz = { c.w, c.h };
             { const int a8 = bf.SourceConstantAlpha; if (shown && !redrew && a8 == la && dst.x == lx && dst.y == ly && c.w == lcw && c.h == lch) { Sleep(40); continue; } la = a8; lx = dst.x; ly = dst.y; lcw = c.w; lch = c.h; redrew = false; }      // nothing changed: the window is not handed to the compositor again
@@ -4746,6 +4879,10 @@ static void SettingsLoad() {
         static const char* text =
             "; Titan Shift settings. 1 = on, 0 = off. Delete this file to get the defaults back. A change counts from the next start of the game.\r\n[TitanShift]\r\n"
             "; Keys (F1 to F12)\r\nKeyTransform=F10\r\nKeyNext=F11\r\n"
+            "; Form: the Titan you picked last. The mod writes this line itself whenever you pick another one (next-form key); delete the line to start as the Attack Titan again.\r\n"
+            "; Combat. DamageMultiplier: how much health your blows take off a Titan (1 = 100 %, 0.5 = 50 %, 2 = 200 %). StunMultiplier: how fast your blows break a Titan's posture (same scale).\r\n"
+            "; A Titan whose posture is broken goes down to any blow; so does one whose health is used up (the Colossal Titan's blows are strong enough to do that at once).\r\nDamageMultiplier=1\r\nStunMultiplier=1\r\n"
+            "; Ears=1: while you are a Titan you hear from your camera instead of from your Scout's feet (the sound no longer cuts out or goes quiet). 0 = the game's own ears\r\nEars=1\r\n"
             "; Titan health: Titans really hurt the form you play. At 0 it gives out and you are the Scout again. With 0 the form cannot be hurt.\r\nHealth=1\r\n"
             "; How much tougher the form is than the game's own numbers: 1 = the game's own damage, 4 = a quarter of it\r\nToughness=4\r\n"
             "; Health back per second (percent of full) after 6 seconds without a hit; 0 = none\r\nRegen=1.2\r\n"
@@ -4764,18 +4901,32 @@ static void SettingsLoad() {
     g_hpOn = I("Health", 1) != 0; g_hpArmor = (std::min)(50.f, (std::max)(0.2f, F("Toughness", 4.f))); g_hpRegen = (std::min)(0.2f, (std::max)(0.f, F("Regen", 1.2f) / 100.f)); g_cdSec = (std::min)(120, (std::max)(0, I("Cooldown", 8))); g_bSec = (std::min)(120, (std::max)(5, I("BerserkSeconds", 25)));
     g_panelOn = I("Panel", 1) != 0; g_dmgOn = I("DamageNumbers", 1) != 0;
     g_thumb = I("HandBite", 1) != 0; g_sceneOn = I("CameraScene", 1) != 0; g_roarOn = I("ArrivalRoar", 0) != 0; g_shakeOn = I("CameraShake", 1) != 0; g_stepShake = I("StepShake", 0) != 0; g_corpseOn = I("BodyStays", 1) != 0; g_plain = I("PlainTransform", 0) != 0;
-    {   char tmp[8] = ""; GetPrivateProfileStringA("TitanShift", "BlowsToKill", "", tmp, sizeof(tmp), ini);          // an ini from an older version: the new keys are added with their defaults and a line of explanation
+    {   char tmp[8] = ""; GetPrivateProfileStringA("TitanShift", "AttackReach", "", tmp, sizeof(tmp), ini);          // an ini from an older version: the new keys are added with their defaults and a line of explanation
         if (!tmp[0]) {
-            static const char* more = "\r\n; Added in 1.1.1. BlowsToKill: how many separate blows bring a Titan down (1 = one blow, as before; 3 = three). AttackReach: how far your blows reach, in percent (100 = as before, 60 = shorter).\r\n; PanelSize: the size of the key list and of the name card, in percent (100 = as before, 130 = bigger).\r\nBlowsToKill=1\r\nAttackReach=100\r\nPanelSize=100\r\n";
-            FILE* f = nullptr; if (!fopen_s(&f, ini, "ab") && f) { fputs(more, f); fclose(f); Log("settings: added BlowsToKill, AttackReach and PanelSize to %s", ini); }
+            static const char* more = "\r\n; Added in 1.1.1. AttackReach: how far your blows reach, in percent (100 = as before, 60 = shorter).\r\n; PanelSize: the size of the key list and of the name card, in percent (100 = as before, 130 = bigger).\r\nAttackReach=100\r\nPanelSize=100\r\n";
+            FILE* f = nullptr; if (!fopen_s(&f, ini, "ab") && f) { fputs(more, f); fclose(f); Log("settings: added AttackReach and PanelSize to %s", ini); }
+        } }
+    {   char tmp[8] = ""; GetPrivateProfileStringA("TitanShift", "BlowsToKill", "", tmp, sizeof(tmp), ini);          // the blows-to-kill system is gone (health and posture, DamageMultiplier / StunMultiplier): its key must not stay behind
+        if (tmp[0]) { WritePrivateProfileStringA("TitanShift", "BlowsToKill", nullptr, ini); Log("settings: BlowsToKill removed from %s (it no longer exists: see DamageMultiplier and StunMultiplier)", ini); } }
+    {   char tmp[8] = ""; GetPrivateProfileStringA("TitanShift", "DamageMultiplier", "", tmp, sizeof(tmp), ini);
+        if (!tmp[0]) {
+            static const char* more = "\r\n; Combat (replaces BlowsToKill). DamageMultiplier: how much health your blows take off a Titan (1 = 100 %, 0.5 = 50 %, 2 = 200 %). StunMultiplier: how fast your blows break a Titan's posture (same scale).\r\n; A Titan whose posture is broken goes down to any blow; so does one whose health is used up (the Colossal Titan's blows are strong enough to do that at once).\r\nDamageMultiplier=1\r\nStunMultiplier=1\r\n";
+            FILE* f = nullptr; if (!fopen_s(&f, ini, "ab") && f) { fputs(more, f); fclose(f); Log("settings: added DamageMultiplier and StunMultiplier to %s", ini); }
+        } }
+    {   char tmp[8] = ""; GetPrivateProfileStringA("TitanShift", "Ears", "", tmp, sizeof(tmp), ini);
+        if (!tmp[0]) {
+            FILE* f = nullptr; if (!fopen_s(&f, ini, "ab") && f) { fputs("\r\n; Ears=1: while you are a Titan you hear from your camera instead of from your Scout's feet (the sound no longer cuts out or goes quiet). 0 = the game's own ears\r\nEars=1\r\n", f); fclose(f); Log("settings: added Ears to %s", ini); }
         } }
     {   char tmp[8] = ""; GetPrivateProfileStringA("TitanShift", "PlainTransform", "", tmp, sizeof(tmp), ini);
         if (!tmp[0]) {
             FILE* f = nullptr; if (!fopen_s(&f, ini, "ab") && f) { fputs("\r\n; Added in 1.1.3. PlainTransform=1: a plain transformation without lightning, blast or bite - try it if the game freezes or closes when you transform\r\nPlainTransform=0\r\n", f); fclose(f); Log("settings: added PlainTransform to %s", ini); }
         } }
-    g_blowsToKill = (std::min)(10, (std::max)(1, I("BlowsToKill", 1))); g_atkReach = (std::min)(150, (std::max)(30, I("AttackReach", 100))) / 100.f; g_uiScale = (std::min)(200, (std::max)(60, I("PanelSize", 100))) / 100.f;
-    Log("settings: keys %s / %s, health %s (toughness %.1f, healing %.1f %% a second), cooldown %ld s, panel %ld, numbers %ld, bite %ld, scene %ld, arrival roar %ld, shake %ld, body stays %ld, blows to kill %ld, reach %.0f %%, panel size %.0f %%",
-        g_keyTfN, g_keyNxN, g_hpOn ? "on" : "off", g_hpArmor, g_hpRegen * 100.f, (long)g_cdSec, (long)g_panelOn, (long)g_dmgOn, (long)g_thumb, (long)g_sceneOn, (long)g_roarOn, (long)g_shakeOn, (long)g_corpseOn, (long)g_blowsToKill, g_atkReach * 100.f, g_uiScale * 100.f);
+    g_dmgMul = (std::min)(20.f, (std::max)(0.05f, F("DamageMultiplier", 1.f))); g_stunMul = (std::min)(20.f, (std::max)(0.05f, F("StunMultiplier", 1.f)));
+    if (I("Ears", 1) == 0) g_earK = -1.f;                                                       // 0: the game's own ears (ListenerHook leaves them alone while g_earK is below 0)
+    {   char fm[32] = ""; S("Form", "", fm); if (fm[0]) for (const ShifterDef& d : kShifters) if (!_stricmp(d.name, fm)) { g_shifterType = d.type; break; } }      // the form picked in an earlier session
+    g_atkReach = (std::min)(150, (std::max)(30, I("AttackReach", 100))) / 100.f; g_uiScale = (std::min)(200, (std::max)(60, I("PanelSize", 100))) / 100.f;
+    Log("settings: keys %s / %s, health %s (toughness %.1f, healing %.1f %% a second), cooldown %ld s, panel %ld, numbers %ld, bite %ld, scene %ld, arrival roar %ld, shake %ld, body stays %ld, damage x%.2f, stun x%.2f, ears %s, form type %ld, reach %.0f %%, panel size %.0f %%",
+        g_keyTfN, g_keyNxN, g_hpOn ? "on" : "off", g_hpArmor, g_hpRegen * 100.f, (long)g_cdSec, (long)g_panelOn, (long)g_dmgOn, (long)g_thumb, (long)g_sceneOn, (long)g_roarOn, (long)g_shakeOn, (long)g_corpseOn, g_dmgMul, g_stunMul, g_earK >= 0.f ? "follow the camera" : "the game's own", (long)g_shifterType, g_atkReach * 100.f, g_uiScale * 100.f);
 }
 #include "hang.inc"
 static DWORD WINAPI Worker(LPVOID) {
