@@ -1178,6 +1178,7 @@ static bool BattleMode(int m) {
 static volatile LONG g_transformed = 0; static volatile LONG g_sceneCut = 0; extern volatile LONG g_presentCalls; static void BlurTick(); static void ScTick(); static void SceneTick();
 #include "eff.inc"
 #include "snd.inc"
+#include "eren_variant.inc"
 #include "blood.inc"
 // ---- mission loader (development): the game's own "start mission N", FUN_14335be40. It writes the request headquarters reads (type 5, the mission's area from the mission table),
 // so it must run on the game thread. Script op "mission <n>"; the table is DB+0xA40+[exe+0x3F23A8C]*8, 1000 records of 0x2E bytes, +0x1C = area (0x5F or more = no mission there).
@@ -1204,7 +1205,7 @@ static void PoolTickHook(void* pool) {
         const bool scene = mode >= 0 && (mode <= 3 || mode == 5 || mode == 27 || mode == 28 || (mode == 12 && play >= 0 && BattleMode(play)));      // loading, the screen before a mission, back at headquarters
         if (scene && g_transformed) InterlockedExchange(&g_sceneCut, 2); play = mode; } }
     if (!battle) { g_poolTickOrig(pool); return; }          // headquarters and menus: nothing is loaded or created there
-    InterlockedIncrement(&g_poolTicks); g_gameTid = GetCurrentThreadId(); if (kDevTools && g_hangTest) { const LONG ms = InterlockedExchange(&g_hangTest, 0); Log("test: holding the game's step for %ld ms", ms); Sleep((DWORD)ms); } g_beatAt = GetTickCount(); g_noteStep = 1; EffTick(); g_noteStep = 2; SndTick(); g_noteStep = 3; BlurTick(); g_noteStep = 4; ScTick(); g_noteStep = 5; SceneTick(); g_noteStep = 0;
+    InterlockedIncrement(&g_poolTicks); g_gameTid = GetCurrentThreadId(); if (kDevTools && g_hangTest) { const LONG ms = InterlockedExchange(&g_hangTest, 0); Log("test: holding the game's step for %ld ms", ms); Sleep((DWORD)ms); } g_beatAt = GetTickCount(); g_noteStep = 1; EffTick(); g_noteStep = 2; SndTick(); ErenVariantTick(); g_noteStep = 3; BlurTick(); g_noteStep = 4; ScTick(); g_noteStep = 5; SceneTick(); g_noteStep = 0;
     if (g_natState == 1 && InterlockedCompareExchange(&g_natState, 3, 1) == 1) { g_noteStep = 6; DoNativeLoad(); g_noteStep = 0; InterlockedExchange(&g_natState, 2); }
     if (g_apState == 1 && InterlockedCompareExchange(&g_apState, 3, 1) == 1) {
         g_noteStep = 7; DoAsyncPreload(); g_noteStep = 0;
@@ -4062,12 +4063,13 @@ static void Card(const char* title, const char* sub, int ix, int n, DWORD ms) {
     SetEvent(g_cardEvent);
 }
 // ---- Berserk (NOTES 62): he roars, and for g_bSec seconds he is in a rage: his body steams and crackles (the game's own 3D effects, in the world), he moves and strikes 1.25 times as fast, his blows reach a quarter further
-// and he takes half the damage. The game has no model of its own for this: the "_D" models are empty death placeholders (second hash 0), so nothing is swapped.
+// and he takes half the damage. Eren uses the native material variant from Soldier's Dance.
 static void BerserkStart() { g_bUntil = (GetTickCount() + (DWORD)g_bSec * 1000u) | 1u; g_bNext = 0; Log("berserk: on for %ld s", (long)g_bSec); Card("BERSERK", "The rage takes him", 0, 0, 2200); }
 static void BerserkTick() {                                  // worker thread
     if (!g_bUntil) return; const DWORD now = GetTickCount();
     if (!g_transformed || !g_drive) { g_bUntil = 0; return; }
     if ((LONG)(now - g_bUntil) >= 0) { g_bUntil = 0; Log("berserk: over"); Card("BERSERK OVER", "The rage fades", 0, 0, 1800); return; }
+    if(g_emberOn && g_shifterType==741) return;
     if ((LONG)(now - g_bNext) < 0) return; g_bNext = now + 420;
     const float H = g_camH > 0.f ? g_camH : 2200.f; if (!StrikeAt(g_tfEren, H)) return;
     const float S = H / 2200.f, T = 0.68f * H; const int steam[3] = { 1031, 1033, 1034 }; static int k = 0; k++;
@@ -4759,6 +4761,7 @@ static void SettingsLoad() {
     auto I = [&](const char* k, int d) { return (int)GetPrivateProfileIntA("TitanShift", k, d, ini); };
     auto F = [&](const char* k, float d) { char b[32] = ""; GetPrivateProfileStringA("TitanShift", k, "", b, sizeof(b), ini); return b[0] ? (float)atof(b) : d; };
     auto S = [&](const char* k, const char* d, char* o) { char b[32] = ""; GetPrivateProfileStringA("TitanShift", k, d, b, sizeof(b), ini); strcpy_s(o, 32, b); return o; };
+    g_emberOn = I("BerserkCracks",1)!=0;
     char kb[32];
     g_keyTf = KeyFromName(S("KeyTransform", "F10", kb), VK_F10, g_keyTfN); g_keyNx = KeyFromName(S("KeyNext", "F11", kb), VK_F11, g_keyNxN); if (g_keyNx == g_keyTf) { g_keyTf = VK_F10; g_keyNx = VK_F11; strcpy_s(g_keyTfN, "F10"); strcpy_s(g_keyNxN, "F11"); }
     g_hpOn = I("Health", 1) != 0; g_hpArmor = (std::min)(50.f, (std::max)(0.2f, F("Toughness", 4.f))); g_hpRegen = (std::min)(0.2f, (std::max)(0.f, F("Regen", 1.2f) / 100.f)); g_cdSec = (std::min)(120, (std::max)(0, I("Cooldown", 8))); g_bSec = (std::min)(120, (std::max)(5, I("BerserkSeconds", 25)));
