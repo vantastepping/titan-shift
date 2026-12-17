@@ -12,6 +12,7 @@
 // spawn is requested. Nothing on disk except the log; the save is never touched.
 #include <windows.h>
 #include <intrin.h>
+#pragma comment(lib, "winmm.lib")
 #include <algorithm>
 #include <cmath>
 #include <cstdarg>
@@ -673,6 +674,7 @@ static void HudTick(uint8_t* titan) {                     // game thread, once p
 #include "scene.inc"
 #include "queue.inc"
 #include "pose.inc"
+#include "thunder.inc"
 static void* CameraGetHook(void* self, int index, float* out) {
     void* result = g_cameraGet(self, index, out); ArmAt(2);
     if (index == 0 && out && *(void**)((uint8_t*)self + 0xd0)) {
@@ -3789,7 +3791,11 @@ static volatile LONG g_thumb = 1;                           // script "thumb 0|1
 static void BiteAndWait(uint8_t* sc) {
     const bool clip = g_biteState && sc && ScoutStands(sc); if (clip) { g_scChar = sc; g_scBlend = 0.12f; g_scStart = g_biteFrom; InterlockedExchange(&g_scPlay, g_biteState); }
     const bool thumb = !clip && g_thumb && sc; if (thumb) { g_armFix = -1.f; g_armLen[2] = 6.f; ArmStart(sc, 1); }      // the hand stays at the mouth until the Titan stands there
-    if (!clip && !thumb && !g_scene) return; Sleep(clip || thumb ? (DWORD)g_biteAt : 330); StrikeHand(sc); Sleep(400);
+    if (!clip && !thumb && !g_plain) ThunderStrike();
+    if (!clip && !thumb && !g_scene) return;
+    Sleep(clip || thumb ? (DWORD)g_biteAt : 330);
+    if ((clip || thumb) && !g_plain) ThunderStrike();
+    StrikeHand(sc); Sleep(400);
     if (thumb && !g_armFrames) Log("bite: this body has another skeleton, no thumb bite");
 }
 static int CooldownLeft() { if (!g_cdUntil) return 0; const LONG d = (LONG)(g_cdUntil - GetTickCount()); return d > 0 ? (int)((d + 999) / 1000) : 0; }
@@ -4759,6 +4765,8 @@ static void SettingsLoad() {
     auto I = [&](const char* k, int d) { return (int)GetPrivateProfileIntA("TitanShift", k, d, ini); };
     auto F = [&](const char* k, float d) { char b[32] = ""; GetPrivateProfileStringA("TitanShift", k, "", b, sizeof(b), ini); return b[0] ? (float)atof(b) : d; };
     auto S = [&](const char* k, const char* d, char* o) { char b[32] = ""; GetPrivateProfileStringA("TitanShift", k, d, b, sizeof(b), ini); strcpy_s(o, 32, b); return o; };
+    g_thunderOn = I("ThunderSound",1)!=0;
+    g_thunderVolume = (std::min)(100,(std::max)(0,I("ThunderVolume",18)));
     char kb[32];
     g_keyTf = KeyFromName(S("KeyTransform", "F10", kb), VK_F10, g_keyTfN); g_keyNx = KeyFromName(S("KeyNext", "F11", kb), VK_F11, g_keyNxN); if (g_keyNx == g_keyTf) { g_keyTf = VK_F10; g_keyNx = VK_F11; strcpy_s(g_keyTfN, "F10"); strcpy_s(g_keyNxN, "F11"); }
     g_hpOn = I("Health", 1) != 0; g_hpArmor = (std::min)(50.f, (std::max)(0.2f, F("Toughness", 4.f))); g_hpRegen = (std::min)(0.2f, (std::max)(0.f, F("Regen", 1.2f) / 100.f)); g_cdSec = (std::min)(120, (std::max)(0, I("Cooldown", 8))); g_bSec = (std::min)(120, (std::max)(5, I("BerserkSeconds", 25)));
@@ -4780,7 +4788,7 @@ static void SettingsLoad() {
 #include "hang.inc"
 static DWORD WINAPI Worker(LPVOID) {
     g_base = (uintptr_t)GetModuleHandleA(nullptr);
-    SettingsLoad();
+    SettingsLoad(); ThunderLoad();
     if (!ReleaseGate()) return 0;              // released file only: right game, right version, only one copy, wait until the game has started
     g_workTid = GetCurrentThreadId(); PlainCheck();
     // The fault guard goes in FIRST. A character of type 740 (group 24) in the mission hits the guarded null read every frame, so there
