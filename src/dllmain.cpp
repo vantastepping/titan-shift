@@ -673,6 +673,8 @@ static void HudTick(uint8_t* titan) {                     // game thread, once p
 #include "scene.inc"
 #include "queue.inc"
 #include "pose.inc"
+static ID3D12CommandQueue* PresentQueue(IDXGISwapChain* sc);
+#include "eyes.inc"
 static void* CameraGetHook(void* self, int index, float* out) {
     void* result = g_cameraGet(self, index, out); ArmAt(2);
     if (index == 0 && out && *(void**)((uint8_t*)self + 0xd0)) {
@@ -684,7 +686,7 @@ static void* CameraGetHook(void* self, int index, float* out) {
         if (g_follow) FollowView(out);
         if (g_scene) SceneView(game, out);
         HudTick((uint8_t*)g_follow);
-        if (g_anchorChar) Project(out);
+        if (g_anchorChar) Project(out); EmberCapture(out);
         if (dump && g_follow) DumpCamera("follow", out);
     }
     return result;
@@ -2896,6 +2898,7 @@ static bool AttackStart(uint8_t* slot0, uint8_t* me, int kind) {                
     const uint64_t t = FindTransitionTo(slot0, id);
     if (!t) { Log("attack: no way into state %u from here", id); return false; }
     if (f && row >= 0 && row < kMoves && !strcmp(f->m[row].name, "Berserk")) BerserkStart();
+    if(type==741 && me==g_tfEren && f && row>=0 && row<kMoves && !strcmp(f->m[row].name,"Roar")) RoarEyesStart();
     float w0 = 0.45f, w1 = 0.9f; const HitInfo* hi = nullptr; __try { hi = HitOf(type, *(int*)(*(uint8_t**)(t + 0xd8) + 4), id); } __except (EXCEPTION_EXECUTE_HANDLER) {}
     bool none = false; if (hi) { w0 = hi->w0; w1 = hi->w1; none = w0 < 0.f; } else if (!NodeWindow(*(uint8_t**)(t + 0xd8), &w0, &w1)) none = f && kind < 4; if (none) { w0 = 1.5f; w1 = 1.6f; }
     float r0 = 0.f, r1 = 0.f; const bool roar = kind == 4 && NodeRoar(*(uint8_t**)(t + 0xd8), &r0, &r1); if (roar) { w0 = r0; w1 = r1; none = false; if (type != 780 && r0 > 1.45f) g_askStart = r0 - 1.35f; }      // he breathes in for a good second, no longer (the War Hammer Titan makes her weapon first)
@@ -3693,6 +3696,7 @@ static void DriveOn(uint8_t* only = nullptr) {
 }
 
 static void DriveOff() {
+    InterlockedExchange64(&g_greenUntil,0);
     InterlockedExchange(&g_drive, 0);
     LocoRestore(); SlowGate(false); Sleep(30); ShowScout(); WakeScout();
     if (g_paceSlot) { __try { *(float*)(g_paceSlot + 0x54) = 1.f; } __except (EXCEPTION_EXECUTE_HANDLER) {} } g_paceSlot = nullptr; g_pace = 1.f; g_jmp.ph = 0; g_jumping = 0; g_camRun = 0; g_camAir = 0; g_want = 0; g_run.on = false; g_runOn = 0;
@@ -3835,7 +3839,7 @@ static void TransformOn() {
             Sleep(30);
         }
         if (!ErenAlive(e)) { Log("transform: the new Eren never became active"); break; }
-        g_tfEren = e;
+        g_tfEren = e; InterlockedExchange64(&g_greenUntil,0);
         InterlockedExchange(&g_hideDepth, g_hideDefault);
         g_parkOff[0] = g_parkOff[1] = 0.f; g_trailN = g_trailHead = 0; g_trailPrevY = 1e9f;       // trail parking: no offset, the footsteps start now
         DriveOn(e); for (int i = 0; i < 20 && !g_drive && ErenAlive(e); i++) { Sleep(100); DriveOn(e); }      // the game may need a moment until it moves the new Titan itself
@@ -4273,7 +4277,7 @@ static void ShotFree() {
     g_sr = ShotRes();
 }
 
-static ID3D12CommandQueue* PresentQueue(IDXGISwapChain* sc);
+
 static bool ShotGrab(IDXGISwapChain* sc, const char* path) {
     bool ok = false;
     IDXGISwapChain3* sc3 = nullptr; ID3D12Resource* bb = nullptr; ID3D12CommandQueue* q = nullptr;
@@ -4357,8 +4361,8 @@ static void ScLook(IDXGISwapChain* sc) {                        // script "queue
     for (int i = 1; i < 400; i++) { void* p = nullptr; __try { p = ((void**)sc)[i]; if ((uintptr_t)p < 0x10000 || ((uintptr_t)p & 7) || (uintptr_t)p > 0x7fffffffffff) continue; void* v = *(void**)p; if (Mod(v, t, sizeof(t)) && !strstr(t, "dxgi")) Log("sclook: +%03x -> %p vtable %s", i * 8, p, t); for (int k = 0; k < 512; k++) for (int j = 0; j < g_qCount; j++) if (((void**)p)[k] == (void*)g_qs[j].q) Log("sclook: +%03x -> %p +%03x holds queue %d", i * 8, p, k * 8, j); } __except (EXCEPTION_EXECUTE_HANDLER) {} }
 }
 #include "blackwatch.inc"
-static HRESULT STDMETHODCALLTYPE PresentHook(IDXGISwapChain* sc, UINT sync, UINT flags) { ArmAt(3); ScLook(sc); ShotMaybe(sc); BlackWatch(sc); return g_origPresent(sc, sync, flags); }
-static HRESULT STDMETHODCALLTYPE Present1Hook(IDXGISwapChain1* sc, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* pp) { ArmAt(3); ScLook(sc); ShotMaybe(sc); BlackWatch(sc); return g_origPresent1(sc, sync, flags, pp); }
+static HRESULT STDMETHODCALLTYPE PresentHook(IDXGISwapChain* sc, UINT sync, UINT flags) { ArmAt(3); ScLook(sc); ShotMaybe(sc); BlackWatch(sc); EmberFrame(sc,flags); return g_origPresent(sc, sync, flags); }
+static HRESULT STDMETHODCALLTYPE Present1Hook(IDXGISwapChain1* sc, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* pp) { ArmAt(3); ScLook(sc); ShotMaybe(sc); BlackWatch(sc); EmberFrame(sc,flags); return g_origPresent1(sc, sync, flags, pp); }
 
 static bool PatchSlot(void** slot, void* fn, void** saveOld) {
     DWORD old = 0;
@@ -4759,6 +4763,7 @@ static void SettingsLoad() {
     auto I = [&](const char* k, int d) { return (int)GetPrivateProfileIntA("TitanShift", k, d, ini); };
     auto F = [&](const char* k, float d) { char b[32] = ""; GetPrivateProfileStringA("TitanShift", k, "", b, sizeof(b), ini); return b[0] ? (float)atof(b) : d; };
     auto S = [&](const char* k, const char* d, char* o) { char b[32] = ""; GetPrivateProfileStringA("TitanShift", k, d, b, sizeof(b), ini); strcpy_s(o, 32, b); return o; };
+    g_cyanOn = I("BerserkEyes",1)!=0;
     char kb[32];
     g_keyTf = KeyFromName(S("KeyTransform", "F10", kb), VK_F10, g_keyTfN); g_keyNx = KeyFromName(S("KeyNext", "F11", kb), VK_F11, g_keyNxN); if (g_keyNx == g_keyTf) { g_keyTf = VK_F10; g_keyNx = VK_F11; strcpy_s(g_keyTfN, "F10"); strcpy_s(g_keyNxN, "F11"); }
     g_hpOn = I("Health", 1) != 0; g_hpArmor = (std::min)(50.f, (std::max)(0.2f, F("Toughness", 4.f))); g_hpRegen = (std::min)(0.2f, (std::max)(0.f, F("Regen", 1.2f) / 100.f)); g_cdSec = (std::min)(120, (std::max)(0, I("Cooldown", 8))); g_bSec = (std::min)(120, (std::max)(5, I("BerserkSeconds", 25)));
