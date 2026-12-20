@@ -3791,7 +3791,11 @@ static void BiteAndWait(uint8_t* sc) {
     const bool thumb = !clip && g_thumb && sc; if (thumb) { g_armFix = -1.f; g_armLen[2] = 6.f; ArmStart(sc, 1); }      // the hand stays at the mouth until the Titan stands there
     if (!clip && !thumb && !g_scene) return; Sleep(clip || thumb ? (DWORD)g_biteAt : 330); StrikeHand(sc); Sleep(400);
     if (thumb && !g_armFrames) Log("bite: this body has another skeleton, no thumb bite");
+    else if (thumb) Log("bite: the hand is at the mouth (%ld frames, %ld bones, face %s)", (long)g_armFrames, (long)g_pn, g_pFace ? "yes" : "no");
 }
+// a character's type as his controller has it (ctl+0x36: 100 for the created character, as "drive: ON" logs it)
+static uint16_t CtlTypeOf(uint8_t* ch) { __try { uint8_t* c = ch ? *(uint8_t**)(ch + 0xb00) : nullptr; return c ? CtlType(c) : 0xffff; } __except (EXCEPTION_EXECUTE_HANDLER) { return 0xffff; } }
+static uint16_t OwnTypeOf(uint8_t* ch) { __try { return ch ? *(uint16_t*)(ch + 0x44) : 0xffff; } __except (EXCEPTION_EXECUTE_HANDLER) { return 0xffff; } }      // the character's own type (char+0x44)
 static int CooldownLeft() { if (!g_cdUntil) return 0; const LONG d = (LONG)(g_cdUntil - GetTickCount()); return d > 0 ? (int)((d + 999) / 1000) : 0; }
 static void TransformOn() {
     if (g_transformed) return;
@@ -3805,6 +3809,10 @@ static void TransformOn() {
         if (!g_preloadOk) { Log("transform: preload failed, nothing created"); Card(me->title, "He could not be loaded here, try again", 0, 0, 2500); InterlockedExchange(&g_tfBusy, 0); return; }
         Card(me->title, "", 0, 0, 1); std::vector<Char> v1 = Collect(); const Char* p1 = FindPlayer(v1); if (!p1) { Log("transform: the player is gone"); InterlockedExchange(&g_tfBusy, 0); return; } g_anchorChar = p1->b;
     }
+    // The player is the one who transforms, whoever he is (with Project Liberio's Another Mode a cast member). His
+    // controller says 100 either way, so the full transformation runs for every body: the bite checks the skeleton
+    // itself (PoseOf) and the scene and lightning only read where he stands.
+    Log("transform: the player is character type %u (controller type %u)", (unsigned)OwnTypeOf(g_anchorChar), (unsigned)CtlTypeOf(g_anchorChar));
     TfMarkOn(); if (g_plain) { static bool told = false; if (!told) { told = true; Card(me->title, "Plain transformation (safe mode)", 0, 0, 3500); } }
     g_tcUntil = 0; g_tcOn = 1; SlowGate(true);                 // the game's slow motion (objects of blows) is shut from the first second of the transformation, not only once he is driven
     SceneGo(1, g_anchorChar, me->type, me->camH); BiteAndWait(g_anchorChar);
@@ -4815,7 +4823,13 @@ static DWORD WINAPI Worker(LPVOID) {
     HANDLE evScript = DevEvent("Local\\aot3titan_script");
     HANDLE evState  = DevEvent("Local\\aot3titan_state");
     HANDLE evTrans  = DevEvent("Local\\aot3titan_transform");
-    InstallShotHook(); g_panelThread = CreateThread(nullptr, 0, PanelThread, nullptr, 0, nullptr); g_watchThread = CreateThread(nullptr, 0, WatchThread, nullptr, 0, nullptr); 
+    // Project Liberio: making the probe device and swap chain this hook needs crashed the game at once, inside NVIDIA
+    // Streamline (sl.common.dll, under sl.interposer / sl.dlss_g) and at exe+0xba049d, twice in a row: Liberio's overlay
+    // is on the same Present. So with Liberio the hook is left out; then no screenshots, no black-screen watch and no
+    // light drawn at the transformation (the lightning, smoke and steam are the game's own effects and still come).
+    if (GetModuleHandleA("Liberio.Aot3.Gameplay.dll")) Log("shot hook NOT installed: Project Liberio is running (its overlay uses the same Present); no transformation light, screenshots or black-screen watch");
+    else InstallShotHook();
+    g_panelThread = CreateThread(nullptr, 0, PanelThread, nullptr, 0, nullptr); g_watchThread = CreateThread(nullptr, 0, WatchThread, nullptr, 0, nullptr); 
     // keep-alive (the game keeps running with its window in the background) is OFF by default; unattended tests switch it on with the script command "keepalive on"
 
     bool was6 = false, was7 = false, was8 = false, was9 = false, was10 = false, was11 = false;

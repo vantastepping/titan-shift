@@ -19,10 +19,11 @@ static PQ PBasis(PV x, PV y, PV z) {                           // rotation that 
     else { const float s = sqrtf(1.f + m22 - m00 - m11) * 2.f; q = { (m02 + m20) / s, (m12 + m21) / s, 0.25f * s, (m10 - m01) / s }; }
     return PNormQ(q);
 }
-static const int kPMax = 800; static int g_pn = 0;           // the body has 107 bones, then come helpers for joints and cloth and the face: 494 in all (model+FA0h -> motion file, count at +0Ah)
+static const int kPMax = 1200; static int g_pn = 0;          // the body has 107 bones, then come helpers for joints and cloth and the face: 494 in all (model+FA0h -> motion file, count at +0Ah); the cast's models have up to 1040 (Mikasa)
 static bool g_pFace = false;                                 // the face of these models: 404 jaw joint (chin, teeth, tongue hang on it), 325 the lips, of which kLowLip belong to the lower one
 static volatile LONG g_armMode = 0, g_armSide = 1, g_armHide = 1, g_armFrames = 0, g_armFaults = 0; static volatile double g_armT0 = 0.0; static uint8_t* volatile g_armChar = nullptr;        // script "arm <mode>", "bitehand 0|1", "bitehide 0|1"
 static volatile float g_mouth[3] = { 0.f, -4.9f, 8.6f }, g_armLen[4] = { 0.42f, 0.62f, 2.6f, 0.45f }, g_armFix = -1.f, g_armAt[3] = {};       // mouth from the head joint (cm: side, up, ahead); seconds: rise, bite, end of the hold, way back; script "armfix <0..1>" holds the pose still
+static bool PUnder(const PBone* bind, int i, int top);
 // The player is drawn from model+580h (the copy with physics): +28h / +30h / +38h are three world poses in turn, +90h says which one is being made (FUN_140183160). All of them are led.
 static int PoseOf(uint8_t* ch, PBone** bind, PBone** w) {
     uint8_t* ctl = *(uint8_t**)(ch + 0xb00); if (!ctl) return 0; uint8_t* vis = *(uint8_t**)(ctl + 0x308); if (!vis) return 0; uint8_t* inst = *(uint8_t**)(vis + 0x40); if (!inst) return 0; uint8_t* m = *(uint8_t**)(inst + 0x130); if (!m) return 0;
@@ -30,7 +31,7 @@ static int PoseOf(uint8_t* ch, PBone** bind, PBone** w) {
     const PBone* p = *bind; static const uint8_t kPar[][2] = { { 1, 0 }, { 6, 5 }, { 7, 6 }, { 8, 7 }, { 17, 5 }, { 18, 5 }, { 19, 17 }, { 20, 18 }, { 21, 19 }, { 22, 20 }, { 23, 21 }, { 24, 22 }, { 30, 23 }, { 31, 24 }, { 60, 23 }, { 61, 24 } };
     for (const auto& k : kPar) if (p[k[0]].par != k[1]) return 0;      // only the human skeleton
     uint8_t* r = *(uint8_t**)(m + 0xfa0); if (!r) return 0; const uint32_t ix = *(uint32_t*)(r + 8); uint8_t* f = *(uint8_t**)(*(uint8_t**)(r + 0x10) + 0x40); f = **(uint8_t***)(*(uint8_t**)(f + 0x10) + (size_t)ix * 8); const int cnt = *(uint16_t*)(f + 10); if (cnt < 107 || cnt > kPMax) return 0;
-    for (int i = 1; i < cnt; i++) if (p[i].par < 0 || p[i].par >= i) return 0;
+    for (int i = 1; i < cnt; i++) { const int q = p[i].par; if (q < 0 || q >= cnt || q == i) return 0; if (q > i && (PUnder(p, i, 19) || PUnder(p, i, 20))) return 0; }      // a joint after its parent only matters in the arms (Eren's models have one on the head)
     g_pn = cnt; g_pFace = cnt > 448 && p[404].par == 319 && p[325].par == 319 && p[319].par == 317 && p[317].par == 8 && p[435].par == 404 && p[434].par == 325;
     int n = 1; uint8_t* c = *(uint8_t**)(m + 0x580); if (c) for (int i = 0; i < 3; i++) { PBone* q = *(PBone**)(c + 0x28 + i * 8); if (q && q != w[0]) w[n++] = q; } return n;
 }
